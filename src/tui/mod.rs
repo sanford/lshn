@@ -37,6 +37,9 @@ use std::io;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// How often to draw with nothing new to show: the ages, in minutes, go on.
+const REDRAW: Duration = Duration::from_secs(60);
+
 /// Stories fetched ahead of the selection, so the list fills in before
 /// it's scrolled to.
 const LIST_AHEAD: usize = 40;
@@ -200,7 +203,7 @@ fn picker() -> Option<Picker> {
         return Some(Picker::halfblocks());
     }
     let mut picker = Picker::from_query_stdio_with_options(QueryStdioOptions {
-        timeout: Duration::from_millis(250),
+        timeout_ms: 250,
         ..QueryStdioOptions::default()
     })
     .ok()?;
@@ -480,9 +483,12 @@ struct App {
     flash: Option<String>,
     /// The mouse is in use.
     mouse_on: bool,
-    /// Where the left button went down on the text, and whether it's
-    /// dragged since: a drag selects, a click follows a link.
-    press: Option<(crate::doc::Spot, bool)>,
+    /// The left button, while it's down on the text.
+    press: Option<mouse::Press>,
+    /// The last click on the text, to count two or three in a row.
+    click: Option<mouse::Click>,
+    /// Where a drag is held past the edge of the text, which scrolls on.
+    drag_edge: Option<(u16, u16)>,
     /// Ctrl-Z was pressed: stop, once the key's handled.
     suspend: bool,
     /// Where big titles were drawn last frame.
@@ -574,6 +580,8 @@ impl App {
             flash: None,
             mouse_on: false,
             press: None,
+            click: None,
+            drag_edge: None,
             suspend: false,
             big_drawn: Vec::new(),
             redraw: false,
@@ -581,19 +589,36 @@ impl App {
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        // Something's changed since the last frame. Drawing only then keeps
+        // an idle lshn from using the processor, or an SSH connection.
+        let mut stale = true;
+        let mut drawn = Instant::now();
+        let mut spun = None;
         loop {
-            self.receive();
+            stale |= self.receive();
             if let Some(draft) = self.editing.take() {
                 self.edit_reply(terminal, draft)?;
+                stale = true;
             }
-            self.restyle();
+            stale |= self.restyle();
             self.preview_theme();
             self.prefetch();
-            self.frame(terminal)?;
+            stale |= self.drag_on();
+            // While something's fetched, a spinner turns.
+            let spin = self.waiting.any().then(fetch::spinner);
+            stale |= std::mem::replace(&mut spun, spin) != spin;
+            // And now and then, to keep the ages current.
+            stale |= self.figure_moving || drawn.elapsed() >= REDRAW;
+            if std::mem::take(&mut stale) {
+                self.frame(terminal)?;
+                drawn = Instant::now();
+            }
             // While fetching, wake up often to show what's come; otherwise
-            // now and then, to keep the ages current.
+            // now and then, for the theme and the ages.
             let wait = if self.waiting.any() || self.figure_moving {
                 Duration::from_millis(30)
+            } else if self.drag_edge.is_some() {
+                Duration::from_millis(50)
             } else {
                 Duration::from_secs(1)
             };
@@ -603,7 +628,10 @@ impl App {
             // Everything that's waiting, then one frame: a key held down
             // doesn't queue up frames to catch up on.
             loop {
-                match event::read()? {
+                let event = event::read()?;
+                // The mouse only moving over it changes nothing.
+                stale |= !matches!(&event, Event::Mouse(m) if m.kind == MouseEventKind::Moved);
+                match event {
                     Event::Key(key) if key.kind == KeyEventKind::Press && self.key(key) => {
                         return Ok(());
                     }
@@ -627,6 +655,7 @@ impl App {
             }
             if std::mem::take(&mut self.suspend) {
                 self.hand_over(terminal, stop)?;
+                stale = true;
             }
         }
     }
@@ -827,10 +856,12 @@ impl App {
 
     /// Takes in whatever the fetcher has sent back. A cached copy shows
     /// until the fetched one replaces it; if fetching fails, the cached
-    /// copy stays.
-    fn receive(&mut self) {
+    /// copy stays. Returns whether there was anything.
+    fn receive(&mut self) -> bool {
+        let mut news = false;
         let mut list_changed = false;
         while let Ok(Done { got, last }) = self.fetcher.done.try_recv() {
+            news = true;
             if last {
                 self.waiting.finish(got.kind());
             }
@@ -961,6 +992,7 @@ impl App {
         if list_changed {
             self.refresh();
         }
+        news
     }
 
     /// Remembers that story `id` has been read, as far as its comments go
@@ -1289,12 +1321,14 @@ impl App {
     }
 
     /// Switches to the Omarchy theme's new colors, if it has changed.
-    fn restyle(&mut self) {
+    /// Returns whether it had.
+    fn restyle(&mut self) -> bool {
         let Some(palette) = self.follow.as_ref().and_then(Follow::changed) else {
-            return;
+            return false;
         };
         // Following is only on with color.
         self.set_theme(Rc::new(Theme::new(Mode::Auto, true, Some(&palette))));
+        true
     }
 
     fn set_theme(&mut self, theme: Rc<Theme>) {

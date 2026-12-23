@@ -1,18 +1,40 @@
 //! The mouse: the wheel scrolls what's under the pointer, clicks choose
-//! stories and follow links, and dragging over the text copies what it
-//! covers.
+//! stories and follow links, and dragging over the text, or clicking it two
+//! or three times, copies what's selected.
 
 use super::nav::Prompt;
 use super::{App, Focus, HeaderHit};
+use crate::doc::Spot;
 use crate::hn::Feed;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Position;
+use std::time::{Duration, Instant};
 
 /// Lines per wheel notch: one, since a wheel or trackpad already goes as
 /// fast as it's turned.
 const WHEEL: isize = 1;
+
+/// Clicks on the same spot this soon after each other count together.
+const AGAIN: Duration = Duration::from_millis(400);
+
+/// The left button, down on the text.
+#[derive(Clone, Copy)]
+pub(super) struct Press {
+    /// Where it went down, and where it's been dragged to.
+    from: Spot,
+    at: Spot,
+    /// Something's selected, to copy when it comes up.
+    selected: bool,
+}
+
+/// A click on the text: when, where on screen, and how many in a row.
+pub(super) struct Click {
+    when: Instant,
+    at: (u16, u16),
+    count: u8,
+}
 
 impl App {
     pub(super) fn mouse(&mut self, m: MouseEvent) {
@@ -92,19 +114,24 @@ impl App {
         }
     }
 
-    /// Pressing on the text and dragging selects what's dragged over, and
-    /// letting go copies it; letting go without dragging follows the link
-    /// clicked on. Returns whether it took the event.
+    /// Pressing on the text and dragging selects what's dragged over, two
+    /// clicks select a word and three a line, and letting go copies it;
+    /// letting go of a plain click follows the link clicked on. Returns
+    /// whether it took the event.
     fn drag(&mut self, m: MouseEvent) -> bool {
         let (x, y) = (m.column, m.row);
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.press = None;
+                self.drag_edge = None;
                 // A click ends a selection made with the keys.
                 if matches!(self.prompt, Some(Prompt::Select { .. })) {
                     self.prompt = None;
                 }
-                let list = self.focus == Focus::List;
+                let count = match self.click.take() {
+                    Some(c) if c.at == (x, y) && c.when.elapsed() < AGAIN => c.count % 3 + 1,
+                    _ => 1,
+                };
                 let Some(doc) = self.current() else {
                     return false;
                 };
@@ -112,43 +139,94 @@ impl App {
                 if !doc.contains(x, y) {
                     return false;
                 }
-                // From the list, a click on the story beside it reads it,
-                // as `Tab` would. The story's laid out afresh, so the
-                // click goes no further.
-                if list {
-                    self.switch_view();
-                    return true;
-                }
                 let spot = doc.spot_at(x, y);
-                self.press = Some((spot, false));
+                doc.selection = match count {
+                    1 => None,
+                    2 => doc.word_at(spot),
+                    _ => Some(doc.whole_line(spot.0)),
+                };
+                let selected = doc.selection.is_some();
+                self.press = Some(Press {
+                    from: spot,
+                    at: spot,
+                    selected,
+                });
+                self.click = Some(Click {
+                    when: Instant::now(),
+                    at: (x, y),
+                    count,
+                });
                 true
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                let Some((from, _)) = self.press else {
+                let Some(mut press) = self.press else {
                     return false;
                 };
-                self.press = Some((from, true));
-                if let Some(doc) = self.current() {
-                    doc.select_to(from, x, y);
+                let Some(doc) = self.current() else {
+                    return true;
+                };
+                let off = doc.past_edge(y);
+                let spot = doc.spot_at(x, y);
+                // Wobbling within a character isn't dragging.
+                if off || spot != press.at {
+                    doc.select_to(press.from, x, y);
+                    press.at = spot;
+                    press.selected = true;
+                    self.press = Some(press);
                 }
+                self.drag_edge = off.then_some((x, y));
                 true
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                let Some((_, dragged)) = self.press.take() else {
+                self.drag_edge = None;
+                let Some(press) = self.press.take() else {
                     return false;
                 };
-                if dragged {
+                if press.selected {
                     let text = self.current().and_then(|d| d.selected_text());
                     if let Some(text) = text {
                         self.put(&text, &super::copy::amount(&text));
                     }
-                } else if let Some(url) = self.current().and_then(|d| d.link_at(x, y)) {
+                } else if self.focus == Focus::List {
+                    // From the list, a click on the story beside it reads
+                    // it, as `Tab` would. The story's laid out afresh, so
+                    // the click goes no further, nor counts towards two.
+                    self.click = None;
+                    self.switch_view();
+                } else if self.click.as_ref().is_none_or(|c| c.count == 1)
+                    && let Some(url) = self.current().and_then(|d| d.link_at(x, y))
+                {
                     self.follow(&url);
                 }
                 true
             }
+            // No button's down: it came up where the terminal couldn't see.
+            MouseEventKind::Moved => {
+                self.press = None;
+                self.drag_edge = None;
+                false
+            }
             _ => false,
         }
+    }
+
+    /// While a drag's held past the edge of the text, scrolls on: the
+    /// terminal only says when the mouse moves, so this is on a timer.
+    /// Returns whether it did.
+    pub(super) fn drag_on(&mut self) -> bool {
+        let (Some((x, y)), Some(press)) = (self.drag_edge, self.press) else {
+            return false;
+        };
+        let Some(doc) = self.current() else {
+            return false;
+        };
+        let top = doc.top();
+        doc.select_to(press.from, x, y);
+        let moved = doc.top() != top;
+        if !moved {
+            self.drag_edge = None;
+        }
+        moved
     }
 
     /// `lshn` in the header goes back to the list, and to the first tab

@@ -26,11 +26,11 @@ two-face = { version = "0.5.2", default-features = false, features = ["syntect-f
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.2"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.157"
 toml = "1.1.6"
 # Pinned: new and single-maintainer, so updates get read before they land.
 omarchy-themes = "=0.1.0"
-ureq = { version = "3.4.2", features = ["json"] }
+ureq = { version = "3.6.0", features = ["json"] }
 dom_smoothie = "0.20.0"
 # dom_smoothie's, to even out tables before it reads the page. Keep in step.
 dom_query = "0.30.0"
@@ -40,7 +40,7 @@ keyring = "4.2.0"
 argon2 = "0.6.0"
 chacha20poly1305 = { version = "0.11.0", features = ["getrandom"] }
 getrandom = "0.4.3"
-ratatui-image = { version = "11.1.0", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 base64 = "0.23"
 

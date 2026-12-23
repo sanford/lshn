@@ -536,6 +536,60 @@ impl Doc {
         self.selection = Some((from, self.spot_at(x, y)));
     }
 
+    /// Whether row `y` is above or below the text.
+    pub fn past_edge(&self, y: u16) -> bool {
+        y < self.rendered_area.y || y >= self.rendered_area.bottom()
+    }
+
+    /// The ends of the word at `spot`: paths and addresses are one word.
+    pub fn word_at(&self, spot: Spot) -> Option<(Spot, Spot)> {
+        use unicode_width::UnicodeWidthChar;
+        let (i, at) = spot;
+        let line = self.lines.get(i)?;
+        let mut col = 0;
+        let mut cells = Vec::new();
+        for c in line.spans.iter().flat_map(|s| s.content.chars()) {
+            let width = c.width().unwrap_or(0);
+            if width > 0 && (line.body.0..line.body.1).contains(&col) {
+                cells.push((col, width, c));
+            }
+            col += width;
+        }
+        let part =
+            |k: usize| !cells[k].2.is_whitespace() && !"\"'`“”‘’()[]{}<>|│,;*".contains(cells[k].2);
+        let hit = cells
+            .iter()
+            .position(|&(col, width, _)| (col..col + width).contains(&at))?;
+        if !part(hit) {
+            return None;
+        }
+        let start = (0..=hit).rev().take_while(|&k| part(k)).last()?;
+        let mut end = (hit..cells.len()).take_while(|&k| part(k)).last()?;
+        // The end of a sentence isn't part of its last word; three dots are
+        // where an address was cut short.
+        let dots = end >= 2 && (end - 2..=end).all(|k| cells[k].2 == '.');
+        while !dots && end > hit && matches!(cells[end].2, '.' | ':' | '!' | '?') {
+            end -= 1;
+        }
+        Some(((i, cells[start].0), (i, cells[end].0)))
+    }
+
+    /// The ends of line `i`, with the lines it was wrapped from and onto.
+    pub fn whole_line(&self, i: usize) -> (Spot, Spot) {
+        const END: usize = usize::MAX / 2;
+        let goes_on = |i: usize| {
+            (self.lines.get(i)).is_some_and(|l| matches!(l.join, Join::Space | Join::Direct))
+        };
+        let (mut first, mut last) = (i, i);
+        while first > 0 && goes_on(first) {
+            first -= 1;
+        }
+        while goes_on(last + 1) {
+            last += 1;
+        }
+        ((first, 0), (last, END))
+    }
+
     /// Whether line `i` has any text of its own, not just bars.
     fn has_text(&self, i: usize) -> bool {
         let line = &self.lines[i];
@@ -600,7 +654,9 @@ impl Doc {
     /// The selected text, to copy.
     pub fn selected_text(&self) -> Option<String> {
         let (from, to) = self.selected()?;
-        let text = self.text_between(from, (to.0, to.1 + 1));
+        let mut text = self.text_between(from, (to.0, to.1 + 1));
+        // Pasted into a shell, a line's end would run it.
+        text.truncate(text.trim_end().len());
         (!text.trim().is_empty()).then_some(text)
     }
 
@@ -1563,6 +1619,41 @@ mod tests {
     }
 
     #[test]
+    fn selects_words_and_whole_lines() {
+        let md = "Run `src/main.rs`, then (maybe) stop. See [https://example.com/a/lon...](https://example.com/a/long/path) for the rest of it.\n\nNext.\n";
+        let mut doc = Doc::new(md.into());
+        doc.layout(40, &Theme::new(crate::theme::Mode::Dark, true, None));
+        let spot = |doc: &Doc, word: &str| {
+            let (i, col) = (doc.lines.iter().enumerate())
+                .find_map(|(i, l)| Some((i, l.text().find(word)?)))
+                .unwrap();
+            (i, col + 1)
+        };
+        for (at, want) in [
+            ("main", "src/main.rs"),
+            ("maybe", "maybe"),
+            ("stop", "stop"),
+            ("example", "https://example.com/a/long/path"),
+        ] {
+            doc.selection = doc.word_at(spot(&doc, at));
+            assert_eq!(doc.selected_text().as_deref(), Some(want));
+        }
+        // Between words there's none.
+        let (line, col) = spot(&doc, " then");
+        assert_eq!(doc.word_at((line, col - 1)), None);
+        // From any line of a paragraph, all of it.
+        let last = spot(&doc, "rest").0;
+        assert!(last > 0);
+        doc.selection = Some(doc.whole_line(last));
+        assert_eq!(
+            doc.selected_text().as_deref(),
+            Some(
+                "Run src/main.rs, then (maybe) stop. See https://example.com/a/long/path for the rest of it."
+            )
+        );
+    }
+
+    #[test]
     fn copies_plain_text_without_bars_and_with_whole_paragraphs() {
         let md = "# Title\n\n> ### ann · 1h ago\n>\n> A first paragraph long enough to wrap onto more lines.\n>\n> > ### bob · 2h ago\n> >\n> > - a list item\n> > - see [https://example.com/a/lon...](https://example.com/a/long/path) and [this](https://x.org)\n\n```\nlet code = \"a line of code that is too long to fit\";\n```\n";
         let mut doc = Doc::new(md.into());
@@ -1631,7 +1722,7 @@ mod tests {
         assert_eq!(doc.text_line(one, 1), two, "over the blank line between");
         assert_eq!(doc.text_line(two, 1), two, "no further than the end");
         doc.select_lines(two, one);
-        assert_eq!(doc.selected_text().unwrap(), "one\n\ntwo\n");
+        assert_eq!(doc.selected_text().unwrap(), "one\n\ntwo");
     }
 
     /// The article arriving above the comments mustn't move the comment
